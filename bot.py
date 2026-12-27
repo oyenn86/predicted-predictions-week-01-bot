@@ -38,6 +38,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -205,15 +206,34 @@ def fetch_instruments(key: str) -> list[dict]:
     return [i for i in items if i.get("tradable") and not i.get("close_only")]
 
 
+def gamma_page(doc) -> tuple[list, str | None]:
+    """One gamma page: keyset replies wrap markets + next_cursor, the
+    plain /markets reply is a bare list with no cursor."""
+    if isinstance(doc, dict):
+        markets = doc.get("markets")
+        cursor = doc.get("next_cursor")
+        return (markets if isinstance(markets, list) else [],
+                cursor if isinstance(cursor, str) and cursor else None)
+    return (doc if isinstance(doc, list) else []), None
+
+
 def fetch_gamma_markets(wanted: set[str]) -> dict[str, dict]:
     """Match predicted.gg symbols to Polymarket gamma markets, most traded
-    first. Returns symbol -> market dict (with the YES price fields)."""
+    first. Returns symbol -> market dict (with the YES price fields).
+
+    Pagination is keyset (/markets/keyset + after_cursor): the plain
+    offset endpoint rejects offset > 2000 with HTTP 422 ("offset too
+    large, use /markets/keyset for deeper pagination"), which killed a
+    tick when not every wanted symbol was found in the first pages."""
     found: dict[str, dict] = {}
-    for offset in range(0, 3000, 100):
-        url = (f"{GAMMA_BASE}/markets?active=true&closed=false"
-               f"&order=volume24hr&ascending=false&limit=100&offset={offset}")
-        markets = http_json(url)
-        if not isinstance(markets, list) or not markets:
+    cursor: str | None = None
+    for _page in range(30):  # up to 3,000 markets, most traded first
+        url = (f"{GAMMA_BASE}/markets/keyset?active=true&closed=false"
+               f"&order=volume24hr&ascending=false&limit=100")
+        if cursor:
+            url += f"&after_cursor={urllib.parse.quote(cursor, safe='')}"
+        markets, cursor = gamma_page(http_json(url))
+        if not markets:
             break
         for market in markets:
             tokens = parse_json_list(
@@ -230,7 +250,7 @@ def fetch_gamma_markets(wanted: set[str]) -> dict[str, dict]:
                     # (the hash includes the outcome token), so the NO
                     # symbol cannot be derived from the YES one by text.
                     found[symbol] = {**market, "_symbols": symbols}
-        if len(found) >= len(wanted) or len(markets) < 100:
+        if len(found) >= len(wanted) or len(markets) < 100 or not cursor:
             break
     return found
 
@@ -526,6 +546,13 @@ def self_test() -> int:
     assert body["asset_class"] == "prediction"
     assert body["client_order_id"] == "mf1.abcd1234.7"
     assert body["qty"] == "123.46"
+    # gamma pagination shapes: keyset dict vs bare list
+    page, cur = gamma_page({"markets": [{"slug": "a"}], "next_cursor": "xyz"})
+    assert page == [{"slug": "a"}] and cur == "xyz"
+    page, cur = gamma_page([{"slug": "b"}])
+    assert page == [{"slug": "b"}] and cur is None
+    page, cur = gamma_page({"markets": "nope", "next_cursor": ""})
+    assert page == [] and cur is None
     print("self-test ok")
     return 0
 
