@@ -35,6 +35,8 @@ import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 import urllib.error
@@ -82,14 +84,53 @@ def log(msg: str) -> None:
 
 
 # --- transport ----------------------------------------------------------
+def _curl_json(url: str, api_key: str | None, payload: dict | None) -> dict | list:
+    """One request via curl (HTTP/2). The venue sits behind Cloudflare,
+    which truncates ~half of urllib HTTP/1.1 responses mid-body
+    (IncompleteRead after a few KB, any page size, Connection: close
+    and gzip notwithstanding; probed 29 Dec 2026: urllib 2/4 at best,
+    curl 4/4 on instruments and positions). The auth header goes via
+    curl's stdin config so the key never appears in argv."""
+    args = ["curl", "-sS", "--compressed", "--max-time", "30",
+            "-H", f"User-Agent: {USER_AGENT}",
+            "-H", "Accept: application/json",
+            "-w", "\n__STATUS__%{http_code}"]
+    config = ""
+    if api_key:
+        config = f'header = "Authorization: Bearer {api_key}"\n'
+        args += ["-K", "-"]
+    if payload is not None:
+        args += ["-H", "Content-Type: application/json",
+                 "--data-binary", json.dumps(payload)]
+    args.append(url)
+    proc = subprocess.run(args, input=config, capture_output=True,
+                          text=True, timeout=45)
+    body, sep, status = proc.stdout.rpartition("\n__STATUS__")
+    if proc.returncode != 0 or not sep:
+        raise ConnectionError(
+            f"curl exit {proc.returncode}: {proc.stderr.strip()[:200]}")
+    if int(status) >= 400:
+        raise RuntimeError(f"HTTP {status} {url}: {body[:400]}")
+    return json.loads(body)
+
+
 def http_json(url: str, api_key: str | None = None, payload: dict | None = None,
               tries: int = 8) -> dict | list:
-    """GETs retry freely (Connection: close + gzip; the transport drops
-    about half of plain requests and truncates large uncompressed
-    bodies). POSTs are only retried by the caller with the exact same
-    body, never blindly here beyond identical resends."""
+    """GETs retry freely. POSTs are only retried by the caller with the
+    exact same body, never blindly here beyond identical resends.
+    curl (HTTP/2) is the primary transport; urllib is the fallback
+    when curl is unavailable."""
     last: Exception | None = None
     for attempt in range(tries):
+        if shutil.which("curl"):
+            try:
+                return _curl_json(url, api_key, payload)
+            except RuntimeError:
+                raise  # HTTP error: definitive answer, no retry
+            except Exception as exc:
+                last = exc
+                time.sleep(1.0 + attempt)
+                continue
         headers = {"Connection": "close", "User-Agent": USER_AGENT,
                    "Accept": "application/json",
                    "Accept-Encoding": "gzip"}
